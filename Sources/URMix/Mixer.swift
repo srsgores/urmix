@@ -1,4 +1,3 @@
-import CoreMIDI
 import Foundation
 import Observation
 import AppKit
@@ -13,7 +12,14 @@ enum Control: Hashable, Codable {
     case trim(Int)
 }
 
-/// All state lives on the main actor; CoreMIDI's threads only hand over bytes.
+/// Level, pan and mute lifted from one lane. Mute is kept as what it means, since inputs store "on" and outputs "muted".
+struct LaneSettings: Equatable {
+    var level: Int
+    var pan: Int?
+    var isMuted: Bool?
+}
+
+/// The state of the device and every way to move it.
 @MainActor @Observable
 final class Mixer {
     nonisolated static let inputs = 16
@@ -34,30 +40,38 @@ final class Mixer {
     /// Sources currently soloed, by their on/off parameter.
     private(set) var soloed: Set<Param> = []
     /// Level, pan and on/off lifted from one lane, ready to drop on another.
-    var copied: (level: Int, pan: Int?, isOn: Int?)?
+    var copied: LaneSettings?
     @ObservationIgnored private var beforeSolo: [Param: Int] = [:]
 
-    @ObservationIgnored private var client: MIDIClientRef = 0
-    @ObservationIgnored private var inPort: MIDIPortRef = 0
-    @ObservationIgnored private var outPort: MIDIPortRef = 0
-    @ObservationIgnored private var source: MIDIEndpointRef = 0
-    @ObservationIgnored private var destination: MIDIEndpointRef = 0
-    @ObservationIgnored private var incoming: [UInt8] = []
+    @ObservationIgnored private let link: DeviceLink
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private let live: Live
     @ObservationIgnored private var lastMeterFrame = Date.distantPast
     @ObservationIgnored private var lastMeterRequest = Date.distantPast
+    /// What each surround trim was last asked for, and the level and balance that wrote for its pair. The request only
+    /// stands while the device still holds what it wrote: once the mix is moved elsewhere the trims are read afresh.
     private var trimTargets: [Int: Int] = [:]
-    @ObservationIgnored private let sendQueue = DispatchQueue(label: "urmix.send")
+    private var trimWritten: [Int: [Int]] = [:]
     /// False from connecting until the remembered levels are back on the device; nothing is remembered meanwhile,
     /// so whatever the device or dspMixFx brought up at startup can never replace what was last set here.
     @ObservationIgnored private var isSettled = false
     @ObservationIgnored private var settleRound = 0
     @ObservationIgnored private var pendingSave: DispatchWorkItem?
-    private static let vendorApp = "com.yamaha.dspMixFx_UR-C"
+    nonisolated private static let vendorApp = "com.yamaha.dspMixFx_UR-C"
+    /// What was set here while the remembered levels were still waiting to go back: it takes their place.
+    @ObservationIgnored private var movedWhileSettling: [Param: Int] = [:]
     @ObservationIgnored private var pollTimer: Timer?
+    /// dspMixFx can move any send without a word, so while it runs the whole mixer is swept, a slice per poll.
+    @ObservationIgnored private var isVendorRunning = false
+    @ObservationIgnored private var sweepPosition = 0
+    private var history = ChangeHistory()
+    /// Told when the device appears or goes away.
+    @ObservationIgnored var whenConnectionChanges: ((Bool) -> Void)?
     /// Params the user just moved: late answers to earlier polls must not drag them back.
     @ObservationIgnored private var heldUntil: [Param: Date] = [:]
-    /// Whether the mixer window is on screen. Hidden, the app drops meters and polls slowly.
+    /// Whether anything on screen draws meters; without that the device is not asked for them.
+    @ObservationIgnored var showsMeters = false
+    /// Whether a window showing levels is on screen. With none, the app polls slowly.
     @ObservationIgnored var isVisible = false {
         didSet {
             guard isVisible != oldValue else { return }
@@ -66,32 +80,34 @@ final class Mixer {
         }
     }
 
-    init(live: Live) {
+    init(live: Live, link: DeviceLink? = nil, defaults: UserDefaults = .standard) {
+        let link = link ?? MidiLink()
         self.live = live
-        let defaults = UserDefaults.standard
+        self.link = link
+        self.defaults = defaults
         names = defaults.dictionary(forKey: "names") as? [String: String] ?? [:]
         widths = defaults.dictionary(forKey: "widths") as? [String: Double] ?? [:]
         // Like the hardware output knob, the master moves every line out until told otherwise.
         linkedLines = Set(defaults.array(forKey: "linkedLines") as? [Int] ?? [0, 1, 2, 3])
         for (line, offset) in defaults.dictionary(forKey: "lineOffsets") as? [String: Double] ?? [:] { lineOffsets[Int(line) ?? -1] = offset }
-        surroundBuses = defaults.array(forKey: "surroundBuses") as? [Int] ?? [0, 1, 2]
-        MIDIClientCreateWithBlock("URMix" as CFString, &client) { [weak self] _ in
-            DispatchQueue.main.async { self?.connect() }
-        }
-        MIDIOutputPortCreate(client, "out" as CFString, &outPort)
-        MIDIInputPortCreateWithBlock(client, "in" as CFString, &inPort) { [weak self] list, _ in
-            var bytes: [UInt8] = []
-            forEachPacket(list) { bytes.append(contentsOf: $0) }
-            DispatchQueue.main.async { self?.consume(bytes) }
-        }
-        connect()
+        let savedBuses = defaults.array(forKey: "surroundBuses") as? [Int] ?? []
+        surroundBuses = savedBuses.count == 3 && savedBuses.allSatisfy((0..<Self.buses).contains) ? savedBuses : [0, 1, 2]
+        link.onMessages = { [weak self] in self?.consume($0) }
+        link.onConnectionChange = { [weak self] in self?.connectionChanged($0) }
+        link.start()
         schedulePolling()
+        isVendorRunning = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == Self.vendorApp }
         // dspMixFx pushes its own saved settings to the device whenever it starts; put ours back after it has.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil,
-                                                          queue: .main) { [weak self] notification in
-            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard app?.bundleIdentifier == Self.vendorApp else { return }
-            MainActor.assumeIsolated { self?.settle() }
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == Self.vendorApp else { return }
+                let hasLaunched = name == NSWorkspace.didLaunchApplicationNotification
+                MainActor.assumeIsolated {
+                    self?.isVendorRunning = hasLaunched
+                    if hasLaunched { self?.settle() }
+                }
+            }
         }
     }
 
@@ -100,7 +116,13 @@ final class Mixer {
     /// Puts back the levels last set here, once the device has reported in and dspMixFx, if it has only just
     /// started, has finished writing its own.
     private func settle() {
+        // Whatever was waiting to be remembered dates from before the device or dspMixFx started over: keep it.
+        // Solo ends with it, since the switches it was holding are about to be written by someone else.
+        rememberLevels(now: true)
+        releaseSolo()
+        pendingSave?.cancel()
         isSettled = false
+        movedWhileSettling = [:]
         settleRound += 1
         let round = settleRound
         let vendorLaunch = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == Self.vendorApp }?.launchDate
@@ -110,27 +132,43 @@ final class Mixer {
             self.refresh()
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 guard let self, round == self.settleRound, self.connected else { return }
-                if let data = UserDefaults.standard.data(forKey: "lastLevels"),
-                   let triples = try? JSONDecoder().decode([[Int]].self, from: data) {
-                    self.restore(Self.levels(from: triples))
-                }
-                self.isSettled = true
-                // With nothing remembered yet, what the device has now becomes the starting point.
-                self.rememberLevels()
+                self.finishSettling()
             }
         }
     }
 
+    func finishSettling() {
+        if let levels = trustedLevels { apply(levels) }
+        isSettled = true
+        // With nothing remembered yet, what the device has now becomes the starting point.
+        rememberLevels()
+    }
+
     /// Remembers the levels a moment after the last change, and at once when quitting.
     func rememberLevels(now: Bool = false) {
-        guard isSettled, connected else { return }
+        guard isSettled, connected else {
+            if now, !movedWhileSettling.isEmpty, let levels = trustedLevels { storeLastLevels(levels) }
+            return
+        }
         pendingSave?.cancel()
         let save = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            UserDefaults.standard.set(try? JSONEncoder().encode(Self.triples(self.levels())), forKey: "lastLevels")
+            self.storeLastLevels(self.levels())
         }
         pendingSave = save
         if now { save.perform() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: save) }
+    }
+
+    /// The levels as last set here. Until the device has settled it may hold its power-up state or what dspMixFx pushed,
+    /// so then these are the remembered levels with whatever was moved here since. Nil when nothing is known yet.
+    var trustedLevels: [Param: Int]? {
+        if isSettled { return isComplete ? levels() : nil }
+        guard let data = defaults.data(forKey: "lastLevels"), let triples = try? JSONDecoder().decode([[Int]].self, from: data) else { return nil }
+        return Self.levels(from: triples).merging(movedWhileSettling.filter { Self.savedIDs.contains($0.key.id) }) { $1 }
+    }
+
+    private func storeLastLevels(_ levels: [Param: Int]) {
+        defaults.set(try? JSONEncoder().encode(Self.triples(levels)), forKey: "lastLevels")
     }
 
     static func triples(_ levels: [Param: Int]) -> [[Int]] {
@@ -147,9 +185,10 @@ final class Mixer {
         pollTimer?.invalidate()
         let timer = Timer.scheduledTimer(withTimeInterval: isVisible ? 0.2 : 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.connected else { return }
                 self.request(Self.outputParams)
-                if self.isVisible { self.keepMetersRunning() }
+                if self.isVisible, self.isVendorRunning { self.sweep() }
+                if self.showsMeters { self.keepMetersRunning() }
             }
         }
         timer.tolerance = isVisible ? 0.02 : 1
@@ -158,86 +197,51 @@ final class Mixer {
 
     // MARK: Device link
 
-    /// The Yamaha driver hides the control port: its endpoints exist only under unique ids built
-    /// from the USB location: location | (model + 1) << 8 | (port + 1) << 4 | 1 (source) or 2 (destination).
-    private static func locate() -> (source: MIDIEndpointRef, destination: MIDIEndpointRef)? {
-        for deviceIndex in 0..<MIDIGetNumberOfDevices() {
-            let device = MIDIGetDevice(deviceIndex)
-            var owner: Unmanaged<CFString>?
-            MIDIObjectGetStringProperty(device, kMIDIPropertyDriverOwner, &owner)
-            guard (owner?.takeRetainedValue() as String?)?.contains("yamaha") == true else { continue }
-            var location: Int32 = 0
-            MIDIObjectGetIntegerProperty(device, "USBLocationID" as CFString, &location)
-            for model in 1...64 {
-                let base = location | Int32(model << 8) | 0x10
-                var source: MIDIObjectRef = 0, destination: MIDIObjectRef = 0
-                var kind = MIDIObjectType.other
-                guard MIDIObjectFindByUniqueID(base | 1, &source, &kind) == noErr, kind == .source,
-                      MIDIObjectFindByUniqueID(base | 2, &destination, &kind) == noErr, kind == .destination
-                else { continue }
-                return (source, destination)
-            }
+    private func connectionChanged(_ isConnected: Bool) {
+        // The last word on the levels while they can still be trusted. What the device holds from here on is unknown,
+        // so solo and undo start over; the switches a solo was holding come back with the remembered levels.
+        rememberLevels(now: true)
+        pendingSave?.cancel()
+        isSettled = false
+        movedWhileSettling = [:]
+        values.merge(beforeSolo) { $1 }
+        soloed = []
+        beforeSolo = [:]
+        history = ChangeHistory()
+        connected = isConnected
+        if isConnected {
+            refresh()
+            settle()
+        } else {
+            // Frozen meters would read as sound.
+            live.clear()
+            settleRound += 1
         }
-        return nil
+        whenConnectionChanges?(isConnected)
     }
 
-    private func connect() {
-        let found = Self.locate()
-        guard found?.source != source || found?.destination != destination else { return }
-        if source != 0 { MIDIPortDisconnectSource(inPort, source) }
-        source = found?.source ?? 0
-        destination = found?.destination ?? 0
-        connected = found != nil
-        guard connected else { return }
-        MIDIPortConnectSource(inPort, source, nil)
-        refresh()
-        settle()
-    }
-
-    /// Parses whatever arrived on the control port: parameter answers and meter frames.
-    private func consume(_ bytes: [UInt8]) {
-        incoming.append(contentsOf: bytes)
-        var updates: [(Param, Int)] = []
-        var meters: [Float]?
-        while let end = incoming.firstIndex(of: 0xF7) {
-            let message = Array(incoming[...end])
-            incoming.removeFirst(end + 1)
-            if message.count > 8, message[5] == 2 {
-                if isVisible { meters = Wire.meters(message) }
+    /// Whatever arrived on the control port: parameter answers and meter frames.
+    private func consume(_ messages: [[UInt8]]) {
+        // By parameter, so that of two answers in one batch the later one counts.
+        var updates: [Param: Int] = [:]
+        for message in messages {
+            if Wire.isMeters(message) {
+                guard showsMeters else { continue }
+                lastMeterFrame = Date()
+                live.setLevels(Wire.meters(message))
             } else if let update = Wire.parse(message) {
-                updates.append(update)
+                updates[update.param] = update.value
             }
         }
-        if let meters {
-            lastMeterFrame = Date()
-            live.setLevels(meters)
-        }
-        guard !updates.isEmpty else { return }
         let now = Date()
-        var hasChanged = false
+        updates = updates.filter { values[$0.key] != $0.value && (heldUntil[$0.key] ?? now) <= now }
+        // Poll answers arrive several times a second; only a real change may restart the save countdown.
+        guard !updates.isEmpty else { return }
         // Changes made elsewhere glide into place instead of jumping.
         withAnimation(.easeOut(duration: 0.18)) {
-            for (param, value) in updates where values[param] != value && (heldUntil[param] ?? now) <= now {
-                values[param] = value
-                hasChanged = true
-            }
+            for (param, value) in updates { values[param] = value }
         }
-        // Poll answers arrive several times a second; only a real change may restart the save countdown.
-        if hasChanged { rememberLevels() }
-    }
-
-    private func send(_ messages: [[UInt8]]) {
-        let port = outPort, endpoint = destination
-        guard endpoint != 0 else { return }
-        sendQueue.async {
-            for message in messages {
-                var list = MIDIPacketList()
-                let packet = MIDIPacketListInit(&list)
-                MIDIPacketListAdd(&list, 1024, packet, 0, message.count, message)
-                MIDISend(port, endpoint, &list)
-                if messages.count > 1 { usleep(1500) }
-            }
-        }
+        rememberLevels()
     }
 
     /// The device streams meters only to a client that keeps announcing itself: each keep-alive
@@ -246,63 +250,24 @@ final class Mixer {
         let now = Date()
         guard now.timeIntervalSince(lastMeterRequest) > 1 else { return }
         lastMeterRequest = now
-        send(now.timeIntervalSince(lastMeterFrame) > 1 ? [Wire.startMeters, Wire.keepAlive] : [Wire.keepAlive])
+        link.send(now.timeIntervalSince(lastMeterFrame) > 1 ? [Wire.startMeters, Wire.keepAlive] : [Wire.keepAlive])
     }
 
     private func request(_ params: [Param]) {
-        send(params.map(Wire.get))
+        link.send(params.map(Wire.get))
+    }
+
+    private func sweep() {
+        let slice = Self.allParams.dropFirst(sweepPosition).prefix(24)
+        sweepPosition = slice.endIndex < Self.allParams.count ? slice.endIndex : 0
+        request(Array(slice))
     }
 
     func refresh() {
-        trimTargets = [:]
-        var params = Self.outputParams + Self.outputs.map(\.param)
-        params += [ID.highPassFrequency, ID.streaming, ID.dawReverbOn, ID.dawReverbLevel, ID.sampleRateCode].map { Param(id: $0) }
-        for line in 0..<Self.lines {
-            params += [ID.followsKnob, ID.followsMute, ID.followsDim].map { Param(id: $0, index: line) }
-        }
-        for stream in 0..<2 {
-            params += (ID.duckerOn...ID.duckerSource + 2).map { Param(id: $0, index: stream) }
-        }
-        for bus in 0..<Self.buses {
-            for base in [ID.busOn, ID.busLevel, ID.busBalance, ID.dawOn, ID.dawLevel, ID.dawBalance] {
-                params.append(Param(id: base + bus))
-            }
-            for stream in 0..<2 {
-                for base in [ID.streamOn, ID.streamLevel, ID.streamBalance] {
-                    params.append(Param(id: base + bus, index: stream))
-                }
-            }
-            for input in 0..<Self.inputs {
-                for base in [ID.channelOn, ID.channelLevel, ID.channelPan] {
-                    params.append(Param(id: base + bus, index: input))
-                }
-            }
-        }
-        for input in 0..<Self.inputs {
-            let perInput = [ID.channelPhase, ID.channelHighPass, ID.channelReverbOn, ID.channelReverbLevel, ID.stripDrive, ID.stripMorph]
-                + Array(ID.insertPoint...ID.insertType + 1)
-            params += perInput.map { Param(id: $0, index: input) }
-        }
-        request(params)
+        request(Self.allParams)
     }
 
-    /// Polled continuously: the levels and switches dspMixFx or the unit's buttons can change.
-    private static let outputParams = ([ID.outputDim, ID.outputMute] + Array(ID.mainLevel...ID.lineDim + 3))
-        .filter { ![ID.followsKnob, ID.followsMute].contains($0) }.map { Param(id: $0) }
-    /// Every physical output with the parameter that picks its source.
-    static let outputs: [(name: String, param: Param)] = [
-        ("Main", Param(id: 71)), ("Line 1", Param(id: 72)), ("Line 2", Param(id: 73)), ("Line 3", Param(id: 74)),
-        ("Line 4", Param(id: 75)), ("Phones 1", Param(id: 69)), ("Phones 2", Param(id: 70)),
-        ("Digital 1", Param(id: 76)), ("Digital 2", Param(id: 77)), ("Digital 3", Param(id: 78)), ("Digital 4", Param(id: 79)),
-    ]
-
-    /// The mix bus feeding an output patch point, if it is fed by a mix at all.
-    func patchedBus(_ patch: Int) -> Int? {
-        // The loopback to the computer is not routable: when on, it always carries the last set of sends.
-        if patch == ID.streaming { return value(Param(id: patch)) == 1 ? Self.buses - 1 : nil }
-        let bus = value(Param(id: patch))
-        return values[Param(id: patch)] != nil && bus < Self.buses ? bus : nil
-    }
+    // MARK: Names and widths
 
     func name(_ key: String, default fallback: String) -> String {
         names[key] ?? fallback
@@ -311,50 +276,45 @@ final class Mixer {
     func rename(_ key: String, to name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         names[key] = trimmed.isEmpty ? nil : trimmed
-        UserDefaults.standard.set(names, forKey: "names")
+        defaults.set(names, forKey: "names")
     }
 
     func setWidth(_ key: String, _ width: Double?) {
         widths[key] = width
-        UserDefaults.standard.set(widths, forKey: "widths")
+        defaults.set(widths, forKey: "widths")
     }
 
-    // MARK: Solo and copying
-
-    /// Every source feeding a mix, by its on/off parameter.
-    static func sources(bus: Int) -> [Param] {
-        (0..<inputs).map { Param(id: ID.channelOn + bus, index: $0) } + [Param(id: ID.dawOn + bus)]
-            + (0..<2).map { Param(id: ID.streamOn + bus, index: $0) }
-    }
+    // MARK: Solo
 
     /// Solo is done here, not in the device: the other sources of the mix are switched off
     /// and get their old state back when the last solo is released.
     func toggleSolo(_ source: Param, bus: Int) {
+        guard connected else { return }
         let group = Self.sources(bus: bus)
-        if soloed.isDisjoint(with: group) { for param in group { beforeSolo[param] = value(param) } }
+        if soloed.isDisjoint(with: group) { for param in group { beforeSolo[param] = values[param] } }
         soloed.formSymmetricDifference([source])
         let active = soloed.intersection(group)
         for param in group {
-            set(param, active.isEmpty ? beforeSolo[param] ?? 1 : active.contains(param) ? 1 : 0)
+            write(param, active.isEmpty ? beforeSolo[param] ?? 1 : active.contains(param) ? 1 : 0)
             if active.isEmpty { beforeSolo[param] = nil }
         }
     }
 
-    /// Called on quit so no mix is left with its sources switched off.
+    /// Every source back as it was. Also called on quit, so no mix is left with its sources switched off.
     func releaseSolo() {
-        for (param, wasOn) in beforeSolo { set(param, wasOn) }
+        for (param, wasOn) in beforeSolo { write(param, wasOn) }
         soloed = []
         beforeSolo = [:]
-        sendQueue.sync {}
     }
 
-    func copyMix(from: Int, to: Int) {
-        func copy(_ base: Int, indices: Range<Int>) {
-            for index in indices { set(Param(id: base + to, index: index), value(Param(id: base + from, index: index))) }
-        }
-        for base in [ID.channelOn, ID.channelLevel, ID.channelPan] { copy(base, indices: 0..<Self.inputs) }
-        for base in [ID.dawOn, ID.dawLevel, ID.dawBalance] { copy(base, indices: 0..<1) }
-        for base in [ID.streamOn, ID.streamLevel, ID.streamBalance] { copy(base, indices: 0..<2) }
+    /// Waits for the last messages to leave, for use just before quitting.
+    func flush() {
+        link.flush()
+    }
+
+    /// The value a control holds once any solo is released: what copying and saving must see.
+    func lasting(_ param: Param) -> Int {
+        beforeSolo[param] ?? value(param)
     }
 
     // MARK: Saved levels
@@ -364,102 +324,65 @@ final class Mixer {
     private static let savedIDs: Set<Int> = Set(Array(16...29) + Array(38...52) + Array(57...79) + Array(90...94) + Array(96...99)
         + Array(101...104) + Array(276...287))
 
+    /// The saved set as it stands, with solo looked through: a soloed mix is not saved as one full of mutes.
     func levels() -> [Param: Int] {
-        values.filter { Self.savedIDs.contains($0.key.id) }
+        values.filter { Self.savedIDs.contains($0.key.id) }.merging(beforeSolo) { $1 }
     }
 
-    func restore(_ levels: [Param: Int]) {
-        for (param, level) in levels where Self.savedIDs.contains(param.id) && value(param) != level { set(param, level) }
+    /// Whether the device has reported enough for a saved copy to mean anything.
+    var isComplete: Bool {
+        connected && levels().count > 100
     }
 
-    // MARK: Insert effects
-
-    func insert(input: Int, slot: Int) -> Insert {
-        Insert(rawValue: value(Param(id: ID.insertType + slot, index: input))) ?? .none
+    /// Brings back a saved set. During startup, or with the device away, it takes the place of the levels waiting to go back.
+    func restore(_ levels: [Param: Int], isUndoable: Bool = false) {
+        let levels = levels.filter { Self.savedIDs.contains($0.key.id) }
+        if !isSettled { storeLastLevels(levels) }
+        guard connected else { return }
+        // A step of its own, however soon after a fader move.
+        history.endStep()
+        apply(levels, isUndoable: isUndoable)
+        history.endStep()
+        movedWhileSettling = [:]
     }
 
-    /// The effect actually switched in on an input, if any.
-    func insert(input: Int) -> Insert? {
-        (0..<2).first { value(Param(id: ID.insertOn + $0, index: input)) == 1 && insert(input: input, slot: $0) != .none }
-            .map { insert(input: input, slot: $0) }
-    }
-
-    /// Follows the vendor library's rules: an input cannot hold two effects of one kind, the unit has
-    /// two guitar amps and one Pitch Fix, and each effect kind has a fixed range of instance numbers.
-    /// Returns false, changing nothing, when the device could not honour the request.
-    @discardableResult
-    func setInsert(_ insert: Insert, input: Int, slot: Int) -> Bool {
-        let old = self.insert(input: input, slot: slot)
-        guard insert != old else { return true }
-        if insert != .none, insert.kind == self.insert(input: input, slot: 1 - slot).kind { return false }
-        let owned = value(Param(id: ID.insertPatch + slot, index: input))
-        let taken = Set((0..<Self.inputs).flatMap { other in (0..<2).map { value(Param(id: ID.insertPatch + $0, index: other)) } })
-            .subtracting([owned])
-        let rate = value(Param(id: ID.sampleRateCode))
-        let patch: Int
-        switch insert.kind {
-        case .none: patch = 0
-        case .strip: patch = input + 1
-        case .amp:
-            guard rate < 4, let free = [17, 18].first(where: { !taken.contains($0) }) else { return false }
-            patch = free
-            set(Param(id: ID.ampType, index: free - 17), insert.rawValue - Insert.clean.rawValue)
-        case .pitch:
-            guard rate < 2, !taken.contains(19) else { return false }
-            patch = 19
+    /// Writes many values at once. Switches a solo is holding change underneath it and show when it is released.
+    func apply(_ levels: [Param: Int], isUndoable: Bool = false) {
+        let changes = levels.filter { lasting($0.key) != $0.value }
+        let now = Date()
+        // Long lists take a while to send; answers to earlier polls must not undo them meanwhile.
+        let hold = 0.4 + Double(changes.count) * 0.004
+        // Quieter first, louder last: half way through a long list the speakers must never be louder than at either end.
+        let ordered = changes.map { (param: $0.key, level: $0.value, loudness: Self.loudness($0.key, from: lasting($0.key), to: $0.value)) }
+            .sorted { $0.loudness < $1.loudness }
+        for (param, level, _) in ordered {
+            if isUndoable, values[param] != nil { history.record(param, from: lasting(param), to: level, at: now) }
+            if beforeSolo[param] != nil { beforeSolo[param] = level } else { write(param, level, hold: hold) }
+            if !isSettled { movedWhileSettling[param] = level }
         }
-        set(Param(id: ID.insertType + slot, index: input), insert.rawValue)
-        setInsertOn(insert != .none, input: input, slot: slot)
-        set(Param(id: ID.insertPatch + slot, index: input), patch)
-        return true
+        rememberLevels()
     }
 
-    func setInsertOn(_ isOn: Bool, input: Int, slot: Int) {
-        guard !isOn || insert(input: input, slot: slot) != .none else { return }
-        set(Param(id: ID.insertOn + slot, index: input), isOn ? 1 : 0)
-        if value(Param(id: ID.insertPatch + slot, index: input)) == 19 { set(Param(id: ID.pitchFixOn), isOn ? 1 : 0) }
+    /// -1 for a change that makes things quieter, 1 for louder, 0 for pans and routing, which can be either.
+    static func loudness(_ param: Param, from old: Int, to new: Int) -> Int {
+        if (ID.phonesSource..<ID.digitalSource + 4).contains(param.id) || Wire.range(param.id).lowerBound < 0 { return 0 }
+        let isMuteOrDim = (ID.lineMute..<ID.lineMute + lines).contains(param.id) || (ID.lineDim..<ID.lineDim + lines).contains(param.id)
+        return (new - old).signum() * (isMuteOrDim ? -1 : 1)
     }
 
-    /// The outputs a mix bus is patched to, e.g. "Main · Line 1".
-    func destinations(bus: Int) -> String {
-        var names = Self.outputs.filter { values[$0.param] == bus }.map(\.name)
-        if patchedBus(ID.streaming) == bus { names.append("Computer") }
-        return names.isEmpty ? "Spare" : names.joined(separator: " · ")
+    // MARK: Undo
+
+    var canUndo: Bool { !history.undos.isEmpty }
+    var canRedo: Bool { !history.redos.isEmpty }
+
+    func undo() {
+        guard connected, let levels = history.undo() else { return }
+        apply(levels)
     }
 
-    /// Compact column heading: the first output a mix feeds, and how many more.
-    func shortTitle(_ bus: Int) -> String {
-        let fed = Self.outputs.filter { values[$0.param] == bus }.map(\.name)
-        guard let first = fed.first else { return "Spare" }
-        return fed.count == 1 ? first : "\(first) +\(fed.count - 1)"
-    }
-
-    /// The device's sample rate, read from its own setting.
-    var sampleRate: String {
-        let rates = ["44.1", "48", "88.2", "96", "176.4", "192"]
-        let code = value(Param(id: ID.sampleRateCode))
-        return (rates.indices.contains(code) ? rates[code] : "?") + " kHz"
-    }
-
-    /// A mix no output is listening to.
-    var spareBus: Int? {
-        (0..<Self.buses).first { bus in !Self.outputs.contains { values[$0.param] == bus } }
-    }
-
-    /// Whether another output plays the same mix as this one.
-    func sharesSends(_ patch: Param) -> Bool {
-        Self.outputs.contains { $0.param != patch && values[$0.param] == value(patch) }
-    }
-
-    /// Gives an output sends of its own: a spare mix, starting as a copy of the one it was sharing.
-    func separate(_ patch: Param) {
-        guard let spare = spareBus else { return }
-        let current = value(patch)
-        if current < Self.buses {
-            copyMix(from: current, to: spare)
-            for base in [ID.busOn, ID.busLevel, ID.busBalance] { set(Param(id: base + spare), value(Param(id: base + current))) }
-        }
-        set(patch, spare)
+    func redo() {
+        guard connected, let levels = history.redo() else { return }
+        apply(levels)
     }
 
     // MARK: Values
@@ -468,15 +391,33 @@ final class Mixer {
         values[param] ?? 0
     }
 
+    /// A move made by hand, whether on screen, by key or by controller. Can be undone.
     func set(_ param: Param, _ value: Int) {
+        guard connected else { return }
+        let old = values[param].map { _ in lasting(param) }
+        let range = Wire.range(param.id)
+        let new = min(max(value, range.lowerBound), range.upperBound)
+        // Counts even when the device happens to stand there already: the remembered levels must not overrule it.
+        if !isSettled { movedWhileSettling[param] = new }
+        // A switch a solo is holding may stand there already and still have to stay there afterwards.
+        guard write(param, new) || lasting(param) != new else { return }
+        if let old, old != new { history.record(param, from: old, to: new) }
+        // Moved by hand during a solo, a switch keeps its new state afterwards.
+        if beforeSolo[param] != nil { beforeSolo[param] = new }
+    }
+
+    /// Sends a value. Returns false when the control already stood there.
+    @discardableResult
+    private func write(_ param: Param, _ value: Int, hold: TimeInterval = 0.4) -> Bool {
         let range = Wire.range(param.id)
         let clamped = min(max(value, range.lowerBound), range.upperBound)
-        guard values[param] != clamped else { return }
+        guard connected, values[param] != clamped else { return false }
         values[param] = clamped
-        heldUntil[param] = Date().addingTimeInterval(0.4)
+        heldUntil[param] = Date().addingTimeInterval(hold)
         rememberLevels()
         // The device announces a value to other clients only when answering a get.
-        send([Wire.set(param, clamped), Wire.get(param)])
+        link.send([Wire.set(param, clamped), Wire.get(param)])
+        return true
     }
 
     func toggle(_ param: Param) {
@@ -509,12 +450,22 @@ final class Mixer {
     /// Main works like a group master on a desk: linked lines keep their own offset from it, in decibels,
     /// so speakers trimmed louder or quieter stay that way wherever the master goes.
     private func setMaster(_ value: Int) {
+        bringBackOutputs()
         let offsets = Dictionary(uniqueKeysWithValues: linkedLines.map { ($0, offset(line: $0)) })
         let main = Param(id: ID.mainLevel)
         set(main, value)
         for (line, offset) in offsets {
             set(Param(id: ID.lineLevel + line), Wire.follow(main: self.value(main), offset: offset))
         }
+    }
+
+    /// A step or an offset only means something from the levels last set here. Before the device has settled, the outputs are put
+    /// back at once, so that a volume key pressed because it came up loud starts from where things were.
+    private func bringBackOutputs() {
+        guard !isSettled, connected, let levels = trustedLevels else { return }
+        let outputs = levels.filter { (ID.mainLevel..<ID.lineLevel + Self.lines).contains($0.key.id)
+            || (ID.lineMute..<ID.lineMute + Self.lines).contains($0.key.id) }
+        for (param, level) in outputs { write(param, level) }
     }
 
     /// How far a line sits above or below Main. The remembered figure is kept while the line is still
@@ -526,19 +477,24 @@ final class Mixer {
         // With either fader fully down there is no ratio to read, so fall back to what was last known.
         let fresh = main > 0 && level > 0 ? Wire.decibels(level) - Wire.decibels(main) : lineOffsets[line] ?? 0
         lineOffsets[line] = fresh
-        UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: lineOffsets.map { (String($0), $1) }), forKey: "lineOffsets")
+        defaults.set(Dictionary(uniqueKeysWithValues: lineOffsets.map { (String($0), $1) }), forKey: "lineOffsets")
         return fresh
     }
 
     /// Volume-key step: half a decibel, or with `isFine` the smallest step the device has
     /// (a quarter of a decibel near the top). Never less than one fader notch.
     func nudgeMaster(up: Bool, isFine: Bool = false) {
+        guard connected else { return }
+        bringBackOutputs()
         let current = get(.master)
+        // Silence is the bottom: one more step down must not wrap to the quietest audible level.
+        guard up || current > 0 else { return }
         let target = isFine ? current : Wire.level(decibels: max(Wire.decibels(current), -74) + (up ? 0.5 : -0.5))
         put(.master, target == current ? current + (up ? 1 : -1) : target)
     }
 
     func toggleMasterMute() {
+        bringBackOutputs()
         let muted = value(Param(id: ID.outputMute)) == 0 ? 1 : 0
         set(Param(id: ID.outputMute), muted)
         for line in linkedLines { set(Param(id: ID.lineMute + line), muted) }
@@ -546,7 +502,7 @@ final class Mixer {
 
     func toggleLink(_ line: Int) {
         linkedLines.formSymmetricDifference([line])
-        UserDefaults.standard.set(Array(linkedLines), forKey: "linkedLines")
+        defaults.set(Array(linkedLines), forKey: "linkedLines")
     }
 
     // MARK: Surround trims
@@ -554,16 +510,17 @@ final class Mixer {
     // urmix: balance law is assumed (linear fade of the far side, positive = right).
     // Calibrate against the meters before trusting the readout to the decibel.
     private func trim(_ channel: Int) -> Int {
-        if let target = trimTargets[channel] { return target }
         let bus = surroundBuses[channel / 2]
         let level = value(Param(id: ID.busLevel + bus))
         let balance = value(Param(id: ID.busBalance + bus))
+        if let target = trimTargets[channel], trimWritten[channel / 2] == [level, balance] { return target }
         let attenuated = channel % 2 == 0 ? balance > 0 : balance < 0
         guard attenuated else { return level }
         return Wire.level(decibels: Wire.decibels(level) + 20 * log10(1 - Double(abs(balance)) / 16))
     }
 
     private func setTrim(_ channel: Int, _ value: Int) {
+        guard connected else { return }
         let partner = channel ^ 1
         trimTargets[partner] = trim(partner)
         trimTargets[channel] = min(max(value, 0), 127)
@@ -574,11 +531,12 @@ final class Mixer {
         let bus = surroundBuses[channel / 2]
         set(Param(id: ID.busLevel + bus), level)
         set(Param(id: ID.busBalance + bus), left >= right ? -steps : steps)
+        trimWritten[channel / 2] = [self.value(Param(id: ID.busLevel + bus)), self.value(Param(id: ID.busBalance + bus))]
     }
 
     func setSurroundBus(pair: Int, bus: Int) {
         surroundBuses[pair] = bus
-        trimTargets = [:]
-        UserDefaults.standard.set(surroundBuses, forKey: "surroundBuses")
+        trimWritten[pair] = nil
+        defaults.set(surroundBuses, forKey: "surroundBuses")
     }
 }

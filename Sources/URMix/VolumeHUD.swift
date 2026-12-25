@@ -74,7 +74,6 @@ struct VolumeHUDView: View {
     private static let margin: CGFloat = 28
     private static let curve = (0.23, 1.0, 0.32, 1.0)
 
-
     var body: some View {
         let level = mixer.get(.master)
         let isMuted = mixer.value(Param(id: ID.outputMute)) == 1

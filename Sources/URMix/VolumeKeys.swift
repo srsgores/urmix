@@ -1,11 +1,13 @@
 import AppKit
-import CoreAudio
 
 /// Routes the keyboard volume keys to the interface while it is the system output.
 @MainActor
 enum VolumeKeys {
     private static weak var mixer: Mixer?
     private static var tap: CFMachPort?
+    /// Keys whose press was taken here. Their repeats and release are taken too, whatever happens to the
+    /// interface meanwhile, so the system never sees half a key press.
+    private static var held: Set<Int> = []
 
     /// Returns false until the app is allowed under Privacy › Accessibility.
     @discardableResult
@@ -38,11 +40,23 @@ enum VolumeKeys {
         guard type.rawValue == 14, let key = NSEvent(cgEvent: event), key.subtype.rawValue == 8 else { return false }
         let code = (key.data1 & 0xFFFF0000) >> 16
         let isDown = (key.data1 & 0xFF00) >> 8 == 0x0A
+        let isRepeat = key.data1 & 1 == 1
         // 0 up, 1 down, 7 mute
-        guard [0, 1, 7].contains(code), let mixer, mixer.connected, interfaceIsOutput() else { return false }
-        if isDown {
+        guard [0, 1, 7].contains(code) else { return false }
+        guard isDown else { return held.remove(code) != nil }
+        if isRepeat {
+            guard held.contains(code) else { return false }
+        } else {
+            guard let mixer, mixer.connected, AudioDevice.interfaceIsOutput else {
+                held.remove(code)
+                return false
+            }
+            held.insert(code)
+        }
+        if let mixer, mixer.connected {
+            // Held down, the volume keys keep stepping but mute switches once.
             if code == 7 {
-                mixer.toggleMasterMute()
+                if !isRepeat { mixer.toggleMasterMute() }
             } else {
                 // As with the system volume, Shift-Option makes the keys take the finest step.
                 mixer.nudgeMaster(up: code == 0, isFine: event.flags.contains(.maskShift) && event.flags.contains(.maskAlternate))
@@ -50,19 +64,5 @@ enum VolumeKeys {
             VolumeHUD.shared.show(for: mixer)
         }
         return true
-    }
-
-    private static func interfaceIsOutput() -> Bool {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var device: AudioDeviceID = 0
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device)
-        address.mSelector = kAudioObjectPropertyName
-        var name: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name)
-        return (name?.takeRetainedValue() as String?)?.contains("UR816C") == true
     }
 }

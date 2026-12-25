@@ -39,7 +39,7 @@ enum SpeakerLayout: String, CaseIterable, Codable {
     /// Writes the layout as the interface's speaker configuration, as Audio MIDI Setup would.
     @discardableResult
     func makeCurrent() -> Bool {
-        guard let device = Self.interface() else { return false }
+        guard let device = AudioDevice.interface() else { return false }
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyPreferredChannelLayout,
                                                  mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
         var size: UInt32 = 0
@@ -57,23 +57,6 @@ enum SpeakerLayout: String, CaseIterable, Codable {
             descriptions[channel].mChannelLabel = channel < labels.count ? labels[channel] : kAudioChannelLabel_Unknown
         }
         return AudioObjectSetPropertyData(device, &address, 0, nil, size, raw) == noErr
-    }
-
-    /// The interface's main playback device: the one whose name ends in "DAW".
-    private static func interface() -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size)
-        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices)
-        address.mSelector = kAudioObjectPropertyName
-        return devices.first { device in
-            var name: Unmanaged<CFString>?
-            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            AudioObjectGetPropertyData(device, &address, 0, nil, &nameSize, &name)
-            return (name?.takeRetainedValue() as String?)?.contains("UR816C DAW") == true
-        }
     }
 }
 
@@ -116,14 +99,37 @@ final class Profiles {
     private(set) var active: SpeakerLayout
     /// The running app the active layout is on account of, by bundle identifier, if any.
     private(set) var cause: String?
+    /// Whether the active layout was picked by hand, so that neither an app nor the fallback decided it.
+    private(set) var isManual = false
+    /// Bundle identifiers of every running app.
+    private(set) var running: Set<String> = []
     private(set) var scenes: [SpeakerLayout: [Param: Int]] = [:]
     private(set) var apps: [AppEntry] = []
 
     @ObservationIgnored private let mixer: Mixer
-    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private let defaults: UserDefaults
+    /// The last automatic decision. A pick made by hand stands until this changes.
+    @ObservationIgnored private var decided: Decision?
 
-    init(mixer: Mixer) {
+    /// The interface was away when the layout changed, so the Mac has not been told yet.
+    @ObservationIgnored private var isLayoutPending = false
+
+    /// Which app decides the layout, if any, and what it decides.
+    struct Decision: Equatable {
+        var app: String?
+        var layout: SpeakerLayout
+    }
+
+    /// One running copy of an app.
+    struct Instance {
+        var process: pid_t
+        var app: String
+        var launched: Date?
+    }
+
+    init(mixer: Mixer, defaults: UserDefaults = .standard) {
         self.mixer = mixer
+        self.defaults = defaults
         assignments = (defaults.dictionary(forKey: "layouts") as? [String: String] ?? [:]).compactMapValues(SpeakerLayout.init)
         fallback = defaults.string(forKey: "fallbackLayout").flatMap(SpeakerLayout.init) ?? .surround
         active = defaults.string(forKey: "activeLayout").flatMap(SpeakerLayout.init) ?? .surround
@@ -134,14 +140,16 @@ final class Profiles {
             }
         }
         let workspace = NSWorkspace.shared.notificationCenter
-        // Will-launch arrives before the app opens its audio, which is when the layout has to be in place.
-        for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+        // Will-launch arrives before the app opens its audio, which is when the layout has to be in place. Did-launch
+        // looks again, in case something else quit before the new app was listed as running.
+        for name in [NSWorkspace.willLaunchApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
                 let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                let identifier = app?.bundleIdentifier
+                let identifier = app?.bundleIdentifier, process = app?.processIdentifier
+                let hasQuit = name == NSWorkspace.didTerminateApplicationNotification
                 MainActor.assumeIsolated {
-                    self?.follow(launching: name == NSWorkspace.willLaunchApplicationNotification ? identifier : nil, quitting:
-                        name == NSWorkspace.didTerminateApplicationNotification ? identifier : nil)
+                    self?.follow(launching: hasQuit ? nil : identifier, quitting: hasQuit ? process : nil)
                 }
             }
         }
@@ -157,7 +165,7 @@ final class Profiles {
     }
 
     func isRunning(_ app: AppEntry) -> Bool {
-        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == app.id }
+        running.contains(app.id)
     }
 
     /// Clicking the layout an app already has takes it away again.
@@ -170,6 +178,8 @@ final class Profiles {
     func setFallback(_ layout: SpeakerLayout) {
         fallback = layout
         defaults.set(layout.rawValue, forKey: "fallbackLayout")
+        // With no app deciding, choosing here takes over from a pick made by hand, even when the choice is the same as before.
+        if decided?.app == nil { decided = nil }
         follow()
     }
 
@@ -183,9 +193,8 @@ final class Profiles {
     /// Each layout keeps the mixer as it was when last in use; nothing has to be saved by hand.
     /// Called when leaving a layout and when the app quits.
     func remember() {
-        let levels = mixer.levels()
-        // Before the device has answered there is nothing real to remember.
-        guard mixer.connected, levels.count > 100 else { return }
+        // Not simply what the device holds: just switched on, or away, it knows nothing of the levels set here.
+        guard let levels = mixer.trustedLevels else { return }
         scenes[active] = levels
         let encoded = Dictionary(uniqueKeysWithValues: scenes.map { layout, levels in
             (layout.rawValue, Mixer.triples(levels))
@@ -193,25 +202,65 @@ final class Profiles {
         defaults.set(try? JSONEncoder().encode(encoded), forKey: "scenes")
     }
 
+    /// A layout picked by hand. It stays until a different app, or a different layout for it, comes to decide.
+    func apply(_ layout: SpeakerLayout) {
+        guard layout != active else { return }
+        // Picking what would have been chosen anyway hands the decision back.
+        isManual = layout != decided?.layout
+        cause = isManual ? nil : decided?.app
+        change(to: layout)
+    }
+
     /// Switches the speakers to a layout and brings back the levels it had when last in use.
-    func apply(_ layout: SpeakerLayout, cause: String? = nil) {
+    private func change(to layout: SpeakerLayout) {
         guard layout != active else { return }
         remember()
         active = layout
-        self.cause = cause
         defaults.set(layout.rawValue, forKey: "activeLayout")
-        layout.makeCurrent()
+        isLayoutPending = !layout.makeCurrent()
+        deviceConnected()
         if let levels = scenes[layout] { mixer.restore(levels) }
     }
 
+    /// Tells the Mac about a layout chosen while the interface was away. Its audio side can appear a moment after its MIDI side.
+    func deviceConnected() {
+        guard isLayoutPending else { return }
+        Task {
+            for _ in 0..<10 where isLayoutPending {
+                isLayoutPending = !active.makeCurrent()
+                if isLayoutPending { try? await Task.sleep(for: .seconds(1)) }
+            }
+        }
+    }
+
+    /// Bundle identifiers of what is running, most recently started first. Goes by process, so an app
+    /// with a second copy open is still running after one of them quits.
+    nonisolated static func identifiers(of instances: [Instance], quitting: pid_t? = nil) -> [String] {
+        instances.filter { $0.process != quitting }
+            .sorted { ($0.launched ?? .distantPast) > ($1.launched ?? .distantPast) }
+            .map(\.app)
+    }
+
     /// The most recently started running app with a layout decides; with none running, the fallback does.
-    private func follow(launching: String? = nil, quitting: String? = nil) {
-        let running = NSWorkspace.shared.runningApplications
-            .sorted { ($0.launchDate ?? .distantPast) > ($1.launchDate ?? .distantPast) }
-            .compactMap(\.bundleIdentifier).filter { $0 != quitting }
-        let deciding = ([launching].compactMap { $0 } + running).first { assignments[$0] != nil }
-        let layout = deciding.flatMap { assignments[$0] } ?? fallback
-        apply(layout, cause: deciding)
-        cause = deciding
+    nonisolated static func decide(running: [String], assignments: [String: SpeakerLayout], fallback: SpeakerLayout) -> Decision {
+        let app = running.first { assignments[$0] != nil }
+        return Decision(app: app, layout: app.flatMap { assignments[$0] } ?? fallback)
+    }
+
+    /// Switches only when the decision itself has changed, so unrelated apps coming and going leave a pick made by hand alone.
+    private func follow(launching: String? = nil, quitting: pid_t? = nil) {
+        let instances = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.compactMap { app in
+            app.bundleIdentifier.map { Instance(process: app.processIdentifier, app: $0, launched: app.launchDate) }
+        }
+        // Once listed with its start time, a new app takes its place in order, so of two starting together the later one decides.
+        let isListed = instances.contains { $0.app == launching && $0.launched != nil }
+        let identifiers = [isListed ? nil : launching].compactMap { $0 } + Self.identifiers(of: instances, quitting: quitting)
+        if running != Set(identifiers) { running = Set(identifiers) }
+        let decision = Self.decide(running: identifiers, assignments: assignments, fallback: fallback)
+        guard decision != decided else { return }
+        decided = decision
+        cause = decision.app
+        isManual = false
+        change(to: decision.layout)
     }
 }

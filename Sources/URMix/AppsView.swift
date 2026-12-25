@@ -37,14 +37,18 @@ struct LayoutPicker: View {
             ForEach(SpeakerLayout.allCases, id: \.self) { layout in
                 let isSelected = layout == selection
                 let ink = isSelected ? Color.black.opacity(0.85) : Theme.dim
-                HStack(spacing: 5) {
-                    LayoutGlyph(layout: layout, tint: ink).frame(width: 13, height: 13)
-                    Text(layout.rawValue).font(.system(size: 11, weight: isSelected ? .semibold : .regular)).foregroundStyle(ink)
+                Button { choose(layout) } label: {
+                    HStack(spacing: 5) {
+                        LayoutGlyph(layout: layout, tint: ink).frame(width: 13, height: 13)
+                        Text(layout.rawValue).font(.system(size: 11, weight: isSelected ? .semibold : .regular)).foregroundStyle(ink)
+                    }
+                    .frame(width: 70, height: 24)
+                    .background { if isSelected { RoundedRectangle(cornerRadius: 6).fill(Theme.gold) } }
+                    .contentShape(Rectangle())
                 }
-                .frame(width: 70, height: 24)
-                .background { if isSelected { RoundedRectangle(cornerRadius: 6).fill(Theme.gold) } }
-                .contentShape(Rectangle())
-                .onTapGesture { choose(layout) }
+                .buttonStyle(.plain)
+                .accessibilityLabel(layout.rawValue)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .padding(2)
@@ -61,6 +65,15 @@ struct LayoutTile: View {
 
     var body: some View {
         let isActive = profiles.active == layout
+        Button { profiles.apply(layout) } label: { face(isActive: isActive) }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .help(isActive ? "In Use Now" : "Switch To \(layout.rawValue) Now")
+            .accessibilityLabel("\(layout.rawValue) Speaker Layout")
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+    }
+
+    private func face(isActive: Bool) -> some View {
         HStack(spacing: 14) {
             LayoutGlyph(layout: layout, tint: isActive ? Theme.gold : Theme.dim).frame(width: 40, height: 40)
             VStack(alignment: .leading, spacing: 7) {
@@ -88,9 +101,6 @@ struct LayoutTile: View {
                 }
         }
         .contentShape(Rectangle())
-        .onHover { isHovered = $0 }
-        .onTapGesture { profiles.apply(layout) }
-        .help(isActive ? "In Use Now" : "Switch To \(layout.rawValue) Now")
     }
 }
 
@@ -98,19 +108,32 @@ struct LayoutTile: View {
 /// and the mixer returns to how it was the last time that layout was in use.
 struct AppsView: View {
     @Environment(Profiles.self) private var profiles
+    @State private var search = ""
+
+    private var matches: [AppEntry] {
+        search.isEmpty ? profiles.apps : profiles.apps.filter { $0.name.localizedStandardContains(search) }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) { ForEach(SpeakerLayout.allCases, id: \.self) { LayoutTile(layout: $0) } }
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    row(icon: Image(systemName: "square.grid.3x3.square"), name: "Everything Else", isRunning: false,
-                        isDeciding: profiles.cause == nil, selection: profiles.fallback) { profiles.setFallback($0) }
-                    ForEach(profiles.apps) { app in
-                        Divider().opacity(0.4)
-                        row(icon: Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)), name: app.name,
-                            isRunning: profiles.isRunning(app), isDeciding: profiles.cause == app.id,
-                            selection: profiles.assignments[app.id]) { profiles.assign($0, to: app) }
+            VStack(spacing: 0) {
+                searchField
+                Divider().opacity(0.4)
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        // Not an app, so it steps aside while one is being looked for.
+                        if search.isEmpty {
+                            row(icon: Image(systemName: "square.grid.3x3.square"), name: "Everything Else", isRunning: false,
+                                isDeciding: profiles.cause == nil && !profiles.isManual,
+                                selection: profiles.fallback) { profiles.setFallback($0) }
+                        }
+                        ForEach(matches) { app in
+                            Divider().opacity(0.4)
+                            row(icon: Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)), name: app.name,
+                                isRunning: profiles.isRunning(app), isDeciding: profiles.cause == app.id && !profiles.isManual,
+                                selection: profiles.assignments[app.id]) { profiles.assign($0, to: app) }
+                        }
                     }
                 }
             }
@@ -124,6 +147,21 @@ struct AppsView: View {
         .onAppear { profiles.loadApps() }
     }
 
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Theme.dim).accessibilityHidden(true)
+            TextField("Search Apps", text: $search)
+                .textFieldStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.text)
+                .onExitCommand { search = "" }
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(Theme.dim) }
+                    .buttonStyle(.plain).help("Clear").accessibilityLabel("Clear Search")
+            }
+        }
+        .frame(height: 16)
+        .padding(.vertical, 9).padding(.horizontal, 12)
+    }
+
     /// The row whose choice is in force right now carries the same gold as the ringed tile above.
     private func row(icon: Image, name: String, isRunning: Bool, isDeciding: Bool, selection: SpeakerLayout?,
                      choose: @escaping (SpeakerLayout) -> Void) -> some View {
@@ -133,6 +171,7 @@ struct AppsView: View {
             if isRunning { Circle().fill(Theme.mint).frame(width: 5, height: 5).help("Running") }
             Spacer()
             LayoutPicker(selection: selection, choose: choose)
+                .accessibilityElement(children: .contain).accessibilityLabel("Layout for \(name)")
         }
         .padding(.vertical, 7).padding(.horizontal, 12)
         .background { if isDeciding { Theme.gold.opacity(0.08) } }

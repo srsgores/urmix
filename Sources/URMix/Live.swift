@@ -1,10 +1,9 @@
-import Accelerate
-import CoreAudio
+import CoreGraphics
 import Foundation
 import Observation
 
 /// Where a strip's meter gets its level (device meter slots) and its spectrogram (captured audio channels).
-struct MeterSource {
+struct MeterSource: Equatable {
     var slots: [Int] = []
     var audio: [Int] = []
 
@@ -42,16 +41,36 @@ final class Live {
     static let changed = Notification.Name("urmix.live.changed")
 
     @ObservationIgnored private var levels: [Float] = []
+    /// Frames have arrived that nothing has drawn yet.
+    @ObservationIgnored private var hasUndrawnLevels = false
     @ObservationIgnored private var lastLevels = Date.distantPast
     @ObservationIgnored private var peaks: [Float] = []
     @ObservationIgnored private var history: [[UInt8]] = []
 
+    /// Nothing is known at all, as opposed to silence.
+    var isEmpty: Bool { levels.isEmpty && peaks.isEmpty }
+
     func setLevels(_ levels: [Float]) {
-        self.levels = levels
+        // Frames between two redraws are merged, so a short peak or clip is never skipped. 100 and up means no reading.
+        if hasUndrawnLevels, self.levels.count == levels.count {
+            self.levels = zip(self.levels, levels).map { $0 < 100 && $1 < 100 ? max($0, $1) : $1 }
+        } else {
+            self.levels = levels
+        }
+        hasUndrawnLevels = true
         // Redrawing costs far more than receiving: twelve pictures a second reads as live.
         let now = Date()
         guard now.timeIntervalSince(lastLevels) > 0.08 else { return }
         lastLevels = now
+        hasUndrawnLevels = false
+        NotificationCenter.default.post(name: Self.changed, object: self)
+    }
+
+    /// Forgets everything shown, for when the device goes away.
+    func clear() {
+        levels = []
+        peaks = []
+        history = []
         NotificationCenter.default.post(name: Self.changed, object: self)
     }
 
@@ -118,187 +137,4 @@ final class Live {
             return (mix(stops[lower].0, stops[lower + 1].0), mix(stops[lower].1, stops[lower + 1].1), mix(stops[lower].2, stops[lower + 1].2))
         }
     }()
-}
-
-/// Captures the interface's inputs and everything the computer plays to it, and turns both into spectra.
-final class Capture {
-    private static let size = 1024
-    private static let hop = 4096
-
-    private let live: Live
-    private var tap = AudioObjectID(kAudioObjectUnknown)
-    private var aggregate = AudioObjectID(kAudioObjectUnknown)
-    private var ioProc: AudioDeviceIOProcID?
-    private let queue = DispatchQueue(label: "urmix.capture")
-    private let control = DispatchQueue(label: "urmix.capture.control")
-    private let setup = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2))!
-    private let window = vDSP.window(ofType: Float.self, usingSequence: .hanningDenormalized, count: Capture.size, isHalfWindow: false)
-    private var bandRanges: [Range<Int>] = []
-    private var rings: [[Float]] = []
-    private var writeIndex = 0
-    private var sinceAnalysis = 0
-
-    init(live: Live) {
-        self.live = live
-    }
-
-    deinit {
-        stop()
-    }
-
-    private static func property<Value>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-                                        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, _ value: inout Value) -> Bool {
-        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
-        var size = UInt32(MemoryLayout<Value>.size)
-        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value) == noErr
-    }
-
-    private static func interface() -> (uid: String, inputs: Int, rate: Double)? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size)
-        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
-        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices)
-        for device in devices {
-            var name: Unmanaged<CFString>?
-            var uid: Unmanaged<CFString>?
-            guard property(device, kAudioObjectPropertyName, &name), property(device, kAudioDevicePropertyDeviceUID, &uid),
-                  let deviceName = name?.takeRetainedValue() as String?, deviceName.contains("UR816C DAW"),
-                  let deviceUID = uid?.takeRetainedValue() as String? else { continue }
-            var rate: Double = 48000
-            _ = property(device, kAudioDevicePropertyNominalSampleRate, &rate)
-            address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                                 mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-            AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size)
-            let list = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: 8)
-            defer { list.deallocate() }
-            AudioObjectGetPropertyData(device, &address, 0, nil, &size, list)
-            let buffers = UnsafeMutableAudioBufferListPointer(list.assumingMemoryBound(to: AudioBufferList.self))
-            return (deviceUID, buffers.reduce(0) { $0 + Int($1.mNumberChannels) }, rate)
-        }
-        return nil
-    }
-
-    /// Runs only while someone is looking: no analysis, and no microphone indicator, in the background.
-    /// Off the main thread because the first start waits on the system permission prompt.
-    func setRunning(_ running: Bool) {
-        control.async { [self] in
-            if running, ioProc == nil { setUp() }
-            guard let ioProc else { return }
-            if running { AudioDeviceStart(aggregate, ioProc) } else { AudioDeviceStop(aggregate, ioProc) }
-        }
-    }
-
-    private func setUp() {
-        guard let interface = Self.interface() else { return }
-        let inputs = interface.inputs
-        DispatchQueue.main.async { Live.playbackOffset = inputs }
-
-        // Passive tap on everything any app plays to the interface.
-        let description = CATapDescription(excludingProcesses: [], deviceUID: interface.uid, stream: 0)
-        description.name = "URMix"
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
-        let hasTap = AudioHardwareCreateProcessTap(description, &tap) == noErr
-
-        var settings: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "URMix Capture",
-            kAudioAggregateDeviceUIDKey: UUID().uuidString,
-            kAudioAggregateDeviceIsPrivateKey: true,
-            kAudioAggregateDeviceMainSubDeviceKey: interface.uid,
-            kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: interface.uid]],
-        ]
-        if hasTap {
-            settings[kAudioAggregateDeviceTapAutoStartKey] = true
-            settings[kAudioAggregateDeviceTapListKey] = [[kAudioSubTapUIDKey: description.uuid.uuidString, kAudioSubTapDriftCompensationKey: true]]
-        }
-        guard AudioHardwareCreateAggregateDevice(settings as CFDictionary, &aggregate) == noErr else { return }
-        // Big buffers: a picture needs no low latency, and every wake-up costs.
-        var bufferFrames = UInt32(Self.size)
-        var bufferAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyBufferFrameSize,
-                                                       mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        AudioObjectSetPropertyData(aggregate, &bufferAddress, 0, nil, UInt32(MemoryLayout<UInt32>.size), &bufferFrames)
-
-        let binWidth = interface.rate / Double(Self.size)
-        let edges = (0...Live.bands).map { 40 * pow(20000 / 40, Double($0) / Double(Live.bands)) / binWidth }
-        bandRanges = (0..<Live.bands).map { band in
-            let lower = min(Int(edges[band]), Self.size / 2 - 1)
-            return lower..<min(max(lower + 1, Int(edges[band + 1])), Self.size / 2)
-        }
-
-        AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregate, queue) { [weak self] _, input, _, output, _ in
-            // We never play anything: hand back silence.
-            for buffer in UnsafeMutableAudioBufferListPointer(output) { memset(buffer.mData, 0, Int(buffer.mDataByteSize)) }
-            self?.consume(UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input)))
-        }
-    }
-
-    func stop() {
-        if let ioProc {
-            AudioDeviceStop(aggregate, ioProc)
-            AudioDeviceDestroyIOProcID(aggregate, ioProc)
-        }
-        ioProc = nil
-        if aggregate != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggregate) }
-        if tap != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tap) }
-    }
-
-    private func consume(_ buffers: UnsafeMutableAudioBufferListPointer) {
-        let channelCount = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
-        guard channelCount > 0, let first = buffers.first, first.mNumberChannels > 0 else { return }
-        if rings.count != channelCount { rings = Array(repeating: Array(repeating: 0, count: Self.size), count: channelCount) }
-        let frames = Int(first.mDataByteSize) / MemoryLayout<Float>.size / Int(first.mNumberChannels)
-        var channel = 0
-        // Only the last window before each analysis is ever read; skip copying the rest.
-        let isNeeded = sinceAnalysis + frames > Self.hop - Self.size
-        for buffer in buffers where isNeeded {
-            let stride = Int(buffer.mNumberChannels)
-            guard let samples = buffer.mData?.assumingMemoryBound(to: Float.self) else { channel += stride; continue }
-            let available = min(frames, Int(buffer.mDataByteSize) / MemoryLayout<Float>.size / max(stride, 1))
-            for offset in 0..<stride {
-                let start = writeIndex
-                rings[channel].withUnsafeMutableBufferPointer { ring in
-                    for frame in 0..<available {
-                        ring[(start + frame) & (Self.size - 1)] = samples[frame * stride + offset]
-                    }
-                }
-                channel += 1
-            }
-        }
-        writeIndex = (writeIndex + frames) % Self.size
-        sinceAnalysis += frames
-        guard sinceAnalysis >= Self.hop else { return }
-        sinceAnalysis = 0
-        analyse()
-    }
-
-    private func analyse() {
-        let half = Self.size / 2
-        var columns: [[UInt8]] = []
-        var peaks: [Float] = []
-        var real = [Float](repeating: 0, count: half), imaginary = [Float](repeating: 0, count: half)
-        var magnitudes = [Float](repeating: 0, count: half)
-        for ring in rings {
-            // Unroll the ring so the newest sample is last.
-            let ordered = Array(ring[writeIndex...] + ring[..<writeIndex])
-            peaks.append(max(20 * log10(vDSP.maximumMagnitude(ordered) + 1e-9), Live.floor))
-            let windowed = vDSP.multiply(ordered, window)
-            real.withUnsafeMutableBufferPointer { realPointer in
-                imaginary.withUnsafeMutableBufferPointer { imaginaryPointer in
-                    var split = DSPSplitComplex(realp: realPointer.baseAddress!, imagp: imaginaryPointer.baseAddress!)
-                    windowed.withUnsafeBytes { vDSP_ctoz($0.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(half)) }
-                    vDSP_fft_zrip(setup, &split, 1, 10, FFTDirection(FFT_FORWARD))
-                    vDSP_zvmags(&split, 1, &magnitudes, 1, vDSP_Length(half))
-                }
-            }
-            columns.append(bandRanges.map { range in
-                // Sine amplitude from a Hann-windowed, vDSP-scaled bin: 2 * sqrt(power) / size.
-                let amplitude = 2 * sqrt(magnitudes[range].max() ?? 0) / Float(Self.size)
-                let decibels = 20 * log10(amplitude + 1e-9)
-                return UInt8(min(max((decibels - Live.floor) / -Live.floor, 0), 1) * 255)
-            })
-        }
-        DispatchQueue.main.async { self.live.push(columns: columns, peaks: peaks) }
-    }
 }

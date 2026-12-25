@@ -1,4 +1,3 @@
-import CoreMIDI
 import Foundation
 
 /// One device parameter: an id from the UR816C table plus a channel index.
@@ -13,6 +12,8 @@ enum ID {
     static let channelOn = 16, channelLevel = 21, channelPan = 26
     static let dawOn = 38, dawLevel = 43, dawBalance = 48
     static let busOn = 57, busLevel = 61, busBalance = 65
+    /// Which mix each output plays.
+    static let phonesSource = 69, mainSource = 71, lineSource = 72, digitalSource = 76
     static let mainLevel = 90, lineLevel = 91, lineMute = 96, lineDim = 101
     /// Per line out: whether it obeys the hardware output knob, mute switch and dim switch.
     static let followsKnob = 95, followsMute = 100, followsDim = 105
@@ -94,6 +95,10 @@ enum Wire {
     static let keepAlive: [UInt8] = setHeader + [0x00, 0x04, 0x00, 0xF7]
 
     /// Meter frame: F0 43 10 3E 14 02 03, then signed 14-bit tenths of a decibel per slot.
+    static func isMeters(_ message: [UInt8]) -> Bool {
+        message.count > 8 && message.starts(with: setHeader) && message[5] == 2
+    }
+
     static func meters(_ message: [UInt8]) -> [Float] {
         stride(from: 7, to: message.count - 2, by: 2).map { offset in
             let raw = Int(message[offset]) << 7 | Int(message[offset + 1])
@@ -140,13 +145,25 @@ enum Wire {
     }
 }
 
-/// Calls `body` with the bytes of every packet. Reads past the 256-byte struct on purpose:
-/// CoreMIDI packets are variable length.
-func forEachPacket(_ list: UnsafePointer<MIDIPacketList>, _ body: (UnsafeRawBufferPointer) -> Void) {
-    var packet = UnsafeRawPointer(list).advanced(by: 4).assumingMemoryBound(to: MIDIPacket.self)
-    for _ in 0..<list.pointee.numPackets {
-        let length = Int(packet.pointee.length)
-        body(UnsafeRawBufferPointer(start: UnsafeRawPointer(packet).advanced(by: 10), count: length))
-        packet = UnsafePointer(MIDIPacketNext(packet))
+/// Cuts the device's byte stream into complete messages. A message that was cut short, or bytes that arrive
+/// before the first start mark, are dropped rather than glued to the next message.
+struct SysExStream {
+    private var pending: [UInt8] = []
+
+    mutating func append(_ bytes: [UInt8]) -> [[UInt8]] {
+        var messages: [[UInt8]] = []
+        for byte in bytes {
+            switch byte {
+            case 0xF0: pending = [byte]
+            case 0xF7:
+                if !pending.isEmpty { messages.append(pending + [byte]) }
+                pending = []
+            // Clock and other real-time bytes may legally appear inside a message.
+            case 0xF8...: continue
+            case 0x80...: pending = []
+            default: if !pending.isEmpty { pending.append(byte) }
+            }
+        }
+        return messages
     }
 }
